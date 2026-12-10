@@ -7,6 +7,8 @@ import streamlit as st
 from dotenv import load_dotenv
 from supabase import create_client
 
+from langchain_core.messages import ToolMessage
+
 import db
 from agent import construir_agente
 
@@ -171,6 +173,29 @@ def burbuja(rol: str, contenido: str) -> None:
             st.markdown(contenido)
 
 
+def reparar_hilo(agente, config) -> None:
+    """Si una ejecución anterior quedó a medias (llamada a herramienta sin respuesta),
+    la cierra para que OpenAI no rechace el historial."""
+    try:
+        msgs = agente.get_state(config).values.get("messages", [])
+        respondidos = {m.tool_call_id for m in msgs if m.type == "tool"}
+        faltantes = [
+            ToolMessage(
+                content="La herramienta no llegó a ejecutarse.",
+                tool_call_id=tc["id"],
+                name=tc["name"],
+            )
+            for m in msgs
+            if m.type == "ai"
+            for tc in (getattr(m, "tool_calls", None) or [])
+            if tc["id"] not in respondidos
+        ]
+        if faltantes:
+            agente.update_state(config, {"messages": faltantes}, as_node="tools")
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- login
 def pantalla_login():
     st.markdown(ESTILOS_LOGIN, unsafe_allow_html=True)
@@ -223,7 +248,11 @@ thread_id = st.session_state.get("thread_id")
 
 with st.sidebar:
     st.markdown("### 🧭 Mis conversaciones")
-    st.caption(f"Sesión: {user['email']}")
+    st.markdown(
+        f"<span style='color:rgba(255,255,255,.8);font-size:.85rem'>Sesión: "
+        f"{html.escape(user['email'])}</span>",
+        unsafe_allow_html=True,
+    )
     if st.button("➕ Nueva conversación", use_container_width=True, type="primary"):
         st.session_state.thread_id = None
         st.rerun()
@@ -275,11 +304,19 @@ if prompt:
         st.session_state.thread_id = thread_id
         db.crear_conversacion(thread_id, user["id"], prompt)
     burbuja("user", prompt)
+    config = {"configurable": {"thread_id": thread_id}}
+    reparar_hilo(agent, config)
     with st.chat_message("assistant"):
         with st.spinner("Buscando en la guía…"):
-            res = agent.invoke(
-                {"messages": [{"role": "user", "content": prompt}]},
-                config={"configurable": {"thread_id": thread_id}},
-            )
-        st.markdown(texto(res["messages"][-1]))
+            try:
+                res = agent.invoke(
+                    {"messages": [{"role": "user", "content": prompt}]}, config=config
+                )
+                respuesta = texto(res["messages"][-1])
+            except Exception:
+                respuesta = None
+        if respuesta is None:
+            st.error("Ocurrió un problema al responder. Intenta de nuevo o abre una nueva conversación.")
+            st.stop()
+        st.markdown(respuesta)
     st.rerun()
